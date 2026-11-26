@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
@@ -549,6 +550,8 @@ static const char s_hlsl_vsh[] =
 "  float4 g_lb;\n"      /* letterbox lift: x scale, y centre, z texture centre (texels), w on */
 "  float4 g_pt;\n"      /* points: x size (px), y params on, z sprite on; w line width (px) */
 "  float4 g_ptp[2];\n"  /* SET_POINT_PARAMS */
+"  uint4 g_vskip;\n"     /* x: inputs not in the vertex rows -- use g_vdef */
+"  float4 g_vdef[16];\n"
 "};\n"
 "cbuffer VC : register(b2) { float4 g_c[192]; };\n"
 "struct VSIO {\n"
@@ -799,6 +802,7 @@ static const char s_hlsl_vsh[] =
 "  VI[8] = i.v8; VI[9] = i.v9; VI[10] = i.v10; VI[11] = i.v11;\n"
 "  VI[12] = i.v12; VI[13] = i.v13; VI[14] = i.v14; VI[15] = i.v15;\n"
 "  uint k;\n"
+"  [unroll] for (k = 0; k < 16; k++) if ((g_vskip.x >> k) & 1u) VI[k] = g_vdef[k];\n"
 "  [unroll] for (k = 0; k < 13; k++) { VT[k] = float4(0, 0, 0, 0); VO[k] = float4(0, 0, 0, 0); }\n"
 "  VO[3].w = 1.0; VO[4].w = 1.0;\n"
 "  VO[9].w = 1.0; VO[10].w = 1.0; VO[11].w = 1.0; VO[12].w = 1.0;\n"
@@ -888,6 +892,8 @@ typedef struct {
     float    lb[4];
     float    pt[4];
     float    ptp[8];
+    uint32_t vskip[4];
+    float    vdef[16][4];
 } GpuVP;
 
 /* Must match the cbuffer above, 16-byte rows. */
@@ -982,6 +988,11 @@ static struct {
     ID3D11GeometryShader *gs_pt, *gs_ln;
     ID3D11InputLayout *il_prog;
     ID3D11Buffer *vb_prog, *ib_prog, *cb_vp, *cb_vc;
+    ID3D11Buffer *vb_heap;                /* see nv2a_gpu_vheap_get */
+    /* One ring of constants for every draw, bound by offset (see cbr_put). */
+    ID3D11DeviceContext1 *ctx1;
+    ID3D11Buffer *cbring;
+    int cbr_on;
     int query_active, query_pending;
     uint32_t zpass_acc;
 
@@ -1344,6 +1355,31 @@ static int vsh_init(PfnCompile comp)
         fprintf(stderr, "  [GPU11] vertex-program objects failed 0x%08lX\n", (unsigned long)hr);
         return 0;
     }
+    {   /* Constants through one ring, bound by offset: see cbr_put.
+         * RECOMP_CB_RING=0 keeps a buffer per kind, re-uploaded per draw. */
+        static const GUID iid_ctx1 =
+            {0xbb2c6faa, 0xb5fb, 0x4082, {0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1}};
+        const char *e = getenv("RECOMP_CB_RING");
+        D3D11_FEATURE_DATA_D3D11_OPTIONS o;
+        memset(&o, 0, sizeof o);
+        G.cbr_on = 0;
+        if (!(e && *e == '0')
+            && SUCCEEDED(ID3D11Device_CheckFeatureSupport(G.dev, D3D11_FEATURE_D3D11_OPTIONS,
+                                                          &o, sizeof o))
+            && o.ConstantBufferOffsetting && o.MapNoOverwriteOnDynamicConstantBuffer
+            && SUCCEEDED(ID3D11DeviceContext_QueryInterface(G.ctx, &iid_ctx1, (void **)&G.ctx1))) {
+            D3D11_BUFFER_DESC rb;
+            memset(&rb, 0, sizeof rb);
+            rb.ByteWidth = 64u << 20;
+            rb.Usage = D3D11_USAGE_DYNAMIC;
+            rb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            rb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            if (SUCCEEDED(ID3D11Device_CreateBuffer(G.dev, &rb, NULL, &G.cbring)))
+                G.cbr_on = 1;
+        }
+        fprintf(stderr, "  [GPU11] draw constants: %s\n", G.cbr_on
+                ? "one ring buffer, bound by offset" : "a buffer per kind, uploaded per draw");
+    }
     fprintf(stderr, "  [GPU11] vertex programs run on the GPU\n");
     return 1;
 }
@@ -1575,12 +1611,14 @@ static void cb_write(ID3D11Buffer *b, const void *data, size_t bytes);
 /* One full-target triangle from src into dst through ps. The next batch's
  * apply() sets every piece of state again, so nothing is restored here. */
 static int s_blit_mode;                    /* g_b.z: ps_present's anti-aliasing */
+static void sc_reset(void);   /* the pipeline state cache, below apply() */
 static void blit(ID3D11RenderTargetView *dst, const D3D11_VIEWPORT *vp,
                  ID3D11ShaderResourceView *src, ID3D11PixelShader *ps,
                  int k, const float f[4], const float g[4])
 {
     static ID3D11ShaderResourceView *const nulls[4] = {NULL, NULL, NULL, NULL};
     BlitCB c;
+    sc_reset();
     memset(&c, 0, sizeof c);
     c.b[1] = k;
     c.b[2] = s_blit_mode;
@@ -2862,6 +2900,44 @@ static int ring_map(ID3D11Buffer *b, UINT cap, UINT *pos, UINT need, UINT align,
 }
 static UINT s_vb_pos, s_vbp_pos, s_ibp_pos;
 
+/* Draw constants through one 16 MB ring, each draw's slice bound by offset
+ * (D3D 11.1 constant-buffer offsetting). Three small buffers renamed with
+ * Map(DISCARD) for every draw -- about 3,900 draws a frame in Ghoulies' busy
+ * rooms -- kept the executor waiting in the driver half its time while an
+ * RTX 2080 Super idled (3 Nov). A slice whose contents match the last one of
+ * its kind is reused without an upload. kind: 0 pixel, 1 program, 2 vertex
+ * constants. Returns 0 when the caller should use the old path. */
+static UINT s_cbr_pos;
+static unsigned s_cbr_gen = 1;
+static int cbr_put(int kind, const void *data, size_t bytes, UINT *first, UINT *num)
+{
+    static struct { size_t n; unsigned gen; UINT first; unsigned char d[8192]; } last[3];
+    D3D11_MAPPED_SUBRESOURCE mp;
+    UINT need = (UINT)((bytes + 255u) & ~(size_t)255u);
+    int at;
+    *num = need / 16u;
+    if (bytes <= sizeof last[0].d && last[kind].gen == s_cbr_gen && last[kind].n == bytes
+        && memcmp(last[kind].d, data, bytes) == 0) {
+        *first = last[kind].first;
+        return 1;
+    }
+    at = ring_map(G.cbring, 64u << 20, &s_cbr_pos, need, 256u, &mp);
+    if (at < 0)
+        return 0;
+    if (at == 0)
+        s_cbr_gen++;                       /* renamed: older slices are gone */
+    memcpy(mp.pData, data, bytes);
+    ID3D11DeviceContext_Unmap(G.ctx, (ID3D11Resource *)G.cbring, 0);
+    *first = (UINT)at / 16u;
+    if (bytes <= sizeof last[0].d) {
+        memcpy(last[kind].d, data, bytes);
+        last[kind].n = bytes;
+        last[kind].gen = s_cbr_gen;
+        last[kind].first = *first;
+    }
+    return 1;
+}
+
 /* ── Specialised combiner shaders ─────────────────────────────────────────
  * The general pixel shader interprets the register combiners from the
  * constant buffer: a loop over up to 8 stages reading registers by index,
@@ -2997,6 +3073,171 @@ static ID3D11PixelShader *ps_for(const GpuCB *cb)
 }
 
 /* Bind everything for state `st` into surface `s`. */
+/* ── Pipeline state cache ─────────────────────────────────────────────
+ * Every draw used to set the whole pipeline again: viewport, scissor,
+ * rasteriser, blend and depth states, shaders, input layout, vertex and
+ * index buffers, constant buffers, and the render target with its
+ * textures (unbound and bound again). With ~3,100 draws a frame in
+ * Ghoulies' Grand Hallway, those calls were most of the "d3d" share of
+ * the executor's time (9 Nov). Each setter below skips a call that would
+ * set what is already set. Anything else that sets state (blit, the
+ * present, the overlay) calls sc_reset() so the next draw sets it all.
+ * Bound objects are referenced by the context, so a pointer that matches
+ * is the same object. RECOMP_GPU_STATE_CACHE=0 turns it off. */
+enum { SCV_VP = 1, SCV_SC = 2, SCV_RS = 4, SCV_IL = 8, SCV_TOPO = 16, SCV_VB = 32,
+       SCV_IB = 64, SCV_VS = 128, SCV_PS = 256, SCV_GS = 512, SCV_OM = 1024,
+       SCV_BS = 2048, SCV_DS = 4096, SCV_PSCB = 8192, SCV_VSCB = 16384 };
+static struct {
+    unsigned valid;
+    D3D11_VIEWPORT vp;
+    D3D11_RECT sc;
+    ID3D11RasterizerState *rs;
+    ID3D11InputLayout *il;
+    D3D11_PRIMITIVE_TOPOLOGY topo;
+    ID3D11Buffer *vb; UINT vbs, vbo;
+    ID3D11Buffer *ib;
+    ID3D11VertexShader *vs;
+    ID3D11PixelShader *ps;
+    ID3D11GeometryShader *gs;
+    ID3D11RenderTargetView *rtv; ID3D11DepthStencilView *dsv;
+    ID3D11ShaderResourceView *srv[4];
+    ID3D11BlendState *bs; float bf[4];
+    ID3D11DepthStencilState *ds; UINT sref;
+    ID3D11Buffer *pscb; UINT pscb_f, pscb_n; int pscb1;
+    ID3D11Buffer *vscb[2]; UINT vscb_f[2], vscb_n[2]; int vscb1;
+} SC;
+static int sc_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPU_STATE_CACHE");
+        on = !(e && *e == '0');
+        fprintf(stderr, "  [GPU11] pipeline state cache %s\n", on ? "on" : "off");
+    }
+    return on;
+}
+static void sc_reset(void) { SC.valid = 0; }
+#define SC_SKIP(bit, same) (sc_on() && (SC.valid & (bit)) && (same))
+static void sc_viewport(const D3D11_VIEWPORT *vp)
+{
+    if (SC_SKIP(SCV_VP, memcmp(&SC.vp, vp, sizeof *vp) == 0)) return;
+    ID3D11DeviceContext_RSSetViewports(G.ctx, 1, vp);
+    SC.vp = *vp; SC.valid |= SCV_VP;
+}
+static void sc_scissor(const D3D11_RECT *r)
+{
+    if (SC_SKIP(SCV_SC, memcmp(&SC.sc, r, sizeof *r) == 0)) return;
+    ID3D11DeviceContext_RSSetScissorRects(G.ctx, 1, r);
+    SC.sc = *r; SC.valid |= SCV_SC;
+}
+static void sc_rs(ID3D11RasterizerState *r)
+{
+    if (SC_SKIP(SCV_RS, SC.rs == r)) return;
+    ID3D11DeviceContext_RSSetState(G.ctx, r);
+    SC.rs = r; SC.valid |= SCV_RS;
+}
+static void sc_il(ID3D11InputLayout *il)
+{
+    if (SC_SKIP(SCV_IL, SC.il == il)) return;
+    ID3D11DeviceContext_IASetInputLayout(G.ctx, il);
+    SC.il = il; SC.valid |= SCV_IL;
+}
+static void sc_topo(D3D11_PRIMITIVE_TOPOLOGY t)
+{
+    if (SC_SKIP(SCV_TOPO, SC.topo == t)) return;
+    ID3D11DeviceContext_IASetPrimitiveTopology(G.ctx, t);
+    SC.topo = t; SC.valid |= SCV_TOPO;
+}
+static void sc_vb(ID3D11Buffer *b, UINT stride, UINT off)
+{
+    if (SC_SKIP(SCV_VB, SC.vb == b && SC.vbs == stride && SC.vbo == off)) return;
+    ID3D11DeviceContext_IASetVertexBuffers(G.ctx, 0, 1, &b, &stride, &off);
+    SC.vb = b; SC.vbs = stride; SC.vbo = off; SC.valid |= SCV_VB;
+}
+static void sc_ib(ID3D11Buffer *b)
+{
+    if (SC_SKIP(SCV_IB, SC.ib == b)) return;
+    ID3D11DeviceContext_IASetIndexBuffer(G.ctx, b, DXGI_FORMAT_R32_UINT, 0);
+    SC.ib = b; SC.valid |= SCV_IB;
+}
+static void sc_vs(ID3D11VertexShader *v)
+{
+    if (SC_SKIP(SCV_VS, SC.vs == v)) return;
+    ID3D11DeviceContext_VSSetShader(G.ctx, v, NULL, 0);
+    SC.vs = v; SC.valid |= SCV_VS;
+}
+static void sc_ps(ID3D11PixelShader *v)
+{
+    if (SC_SKIP(SCV_PS, SC.ps == v)) return;
+    ID3D11DeviceContext_PSSetShader(G.ctx, v, NULL, 0);
+    SC.ps = v; SC.valid |= SCV_PS;
+}
+static void sc_gs(ID3D11GeometryShader *v)
+{
+    if (SC_SKIP(SCV_GS, SC.gs == v)) return;
+    ID3D11DeviceContext_GSSetShader(G.ctx, v, NULL, 0);
+    SC.gs = v; SC.valid |= SCV_GS;
+}
+/* The render target and the four textures. A new target unbinds the
+ * textures first (one sampled by the last draw may be this draw's target). */
+static void sc_om_srv(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv,
+                      ID3D11ShaderResourceView *const srvs[4])
+{
+    static ID3D11ShaderResourceView *const nulls[4] = {NULL, NULL, NULL, NULL};
+    ID3D11ShaderResourceView *srv[4];
+    int i, same_t;
+    for (i = 0; i < 4; i++)
+        srv[i] = srvs[i];
+    same_t = SC_SKIP(SCV_OM, SC.rtv == rtv && SC.dsv == dsv);
+    if (same_t && memcmp(SC.srv, srv, sizeof srv) == 0)
+        return;
+    if (!same_t) {
+        ID3D11DeviceContext_PSSetShaderResources(G.ctx, 0, 4, (ID3D11ShaderResourceView **)nulls);
+        ID3D11DeviceContext_OMSetRenderTargets(G.ctx, 1, &rtv, dsv);
+    }
+    ID3D11DeviceContext_PSSetShaderResources(G.ctx, 0, 4, srv);
+    SC.rtv = rtv; SC.dsv = dsv;
+    memcpy(SC.srv, srv, sizeof srv);
+    SC.valid |= SCV_OM;
+}
+static void sc_blend(ID3D11BlendState *b, const float bf[4])
+{
+    if (SC_SKIP(SCV_BS, SC.bs == b && memcmp(SC.bf, bf, sizeof SC.bf) == 0)) return;
+    ID3D11DeviceContext_OMSetBlendState(G.ctx, b, bf, 0xFFFFFFFFu);
+    SC.bs = b; memcpy(SC.bf, bf, sizeof SC.bf); SC.valid |= SCV_BS;
+}
+static void sc_depth(ID3D11DepthStencilState *d, UINT ref)
+{
+    if (SC_SKIP(SCV_DS, SC.ds == d && SC.sref == ref)) return;
+    ID3D11DeviceContext_OMSetDepthStencilState(G.ctx, d, ref);
+    SC.ds = d; SC.sref = ref; SC.valid |= SCV_DS;
+}
+/* Pixel constants, slot 0: ring slice (ring = 1) or a plain buffer. */
+static void sc_pscb(ID3D11Buffer *b, int ring, UINT f, UINT n)
+{
+    if (SC_SKIP(SCV_PSCB, SC.pscb == b && SC.pscb1 == ring
+                && (!ring || (SC.pscb_f == f && SC.pscb_n == n)))) return;
+    if (ring)
+        ID3D11DeviceContext1_PSSetConstantBuffers1(G.ctx1, 0, 1, &b, &f, &n);
+    else
+        ID3D11DeviceContext_PSSetConstantBuffers(G.ctx, 0, 1, &b);
+    SC.pscb = b; SC.pscb1 = ring; SC.pscb_f = f; SC.pscb_n = n; SC.valid |= SCV_PSCB;
+}
+/* Vertex-program constants, slots 1 and 2. */
+static void sc_vscb(ID3D11Buffer *const b[2], int ring, const UINT f[2], const UINT n[2])
+{
+    if (SC_SKIP(SCV_VSCB, SC.vscb[0] == b[0] && SC.vscb[1] == b[1] && SC.vscb1 == ring
+                && (!ring || (SC.vscb_f[0] == f[0] && SC.vscb_f[1] == f[1]
+                              && SC.vscb_n[0] == n[0] && SC.vscb_n[1] == n[1])))) return;
+    if (ring)
+        ID3D11DeviceContext1_VSSetConstantBuffers1(G.ctx1, 1, 2, (ID3D11Buffer **)b, f, n);
+    else
+        ID3D11DeviceContext_VSSetConstantBuffers(G.ctx, 1, 2, (ID3D11Buffer **)b);
+    SC.vscb[0] = b[0]; SC.vscb[1] = b[1]; SC.vscb1 = ring;
+    if (ring) { SC.vscb_f[0] = f[0]; SC.vscb_f[1] = f[1]; SC.vscb_n[0] = n[0]; SC.vscb_n[1] = n[1]; }
+    SC.valid |= SCV_VSCB;
+}
+
 static void apply(const Nv2aGpuState *st, GSurf *s, GZbuf *z,
                   ID3D11ShaderResourceView *const srvs[4],
                   const GpuCB *cb, int clear)
@@ -3004,19 +3245,16 @@ static void apply(const Nv2aGpuState *st, GSurf *s, GZbuf *z,
     D3D11_VIEWPORT vp;
     D3D11_RECT sc;
     UINT stride = sizeof(Nv2aGpuVert), off = 0;
-    ID3D11ShaderResourceView *srv[4];
     float bf[4];
-    static ID3D11ShaderResourceView *const nulls[4] = {NULL, NULL, NULL, NULL};
-    int i;
 
     vp.TopLeftX = 0; vp.TopLeftY = 0;
     vp.Width = (float)(s->w * G.k); vp.Height = (float)(s->h * G.k);
     vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
-    ID3D11DeviceContext_RSSetViewports(G.ctx, 1, &vp);
+    sc_viewport(&vp);
     sc.left = (LONG)(st->clip_x * G.k); sc.top = (LONG)(st->clip_y * G.k);
     sc.right = (LONG)((st->clip_x + st->clip_w) * G.k);
     sc.bottom = (LONG)((st->clip_y + st->clip_h) * G.k);
-    ID3D11DeviceContext_RSSetScissorRects(G.ctx, 1, &sc);
+    sc_scissor(&sc);
     {   /* culling: one rasteriser state per (cull face, winding) */
         static ID3D11RasterizerState *rs_c[2][2];
         static int flip = -1;
@@ -3041,24 +3279,26 @@ static void apply(const Nv2aGpuState *st, GSurf *s, GZbuf *z,
             if (rs_c[back][ccw])
                 r = rs_c[back][ccw];
         }
-        ID3D11DeviceContext_RSSetState(G.ctx, r);
+        sc_rs(r);
     }
-    ID3D11DeviceContext_IASetInputLayout(G.ctx, G.il);
-    ID3D11DeviceContext_IASetPrimitiveTopology(G.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11DeviceContext_IASetVertexBuffers(G.ctx, 0, 1, &G.vb, &stride, &off);
-    ID3D11DeviceContext_VSSetShader(G.ctx, G.vs, NULL, 0);
-    ID3D11DeviceContext_PSSetShader(G.ctx,
-        (G.ps_zoff && (cb->zo[0] != 0.0f || cb->zo[1] != 0.0f
-                       || ((cb->rc[1] >> 15) & 0x1F) == 0x0A)) ? G.ps_zoff : ps_for(cb), NULL, 0);
-    cb_write(G.cb, cb, sizeof *cb);
-    ID3D11DeviceContext_PSSetConstantBuffers(G.ctx, 0, 1, &G.cb);
-    /* Unbind first: a surface sampled by the last draw may be this draw's
-     * target, and D3D refuses the target while it is still an input. */
-    ID3D11DeviceContext_PSSetShaderResources(G.ctx, 0, 4, (ID3D11ShaderResourceView **)nulls);
-    ID3D11DeviceContext_OMSetRenderTargets(G.ctx, 1, &s->rtv, z ? z->dsv : NULL);
-    for (i = 0; i < 4; i++)
-        srv[i] = srvs[i];
-    ID3D11DeviceContext_PSSetShaderResources(G.ctx, 0, 4, srv);
+    sc_il(G.il);
+    sc_topo(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    sc_vb(G.vb, stride, off);
+    sc_vs(G.vs);
+    sc_ps((G.ps_zoff && (cb->zo[0] != 0.0f || cb->zo[1] != 0.0f
+                         || ((cb->rc[1] >> 15) & 0x1F) == 0x0A)) ? G.ps_zoff : ps_for(cb));
+    {
+        UINT f, n;
+        if (G.cbr_on && cbr_put(0, cb, sizeof *cb, &f, &n))
+            sc_pscb(G.cbring, 1, f, n);
+        else {
+            cb_write(G.cb, cb, sizeof *cb);
+            sc_pscb(G.cb, 0, 0, 0);
+        }
+    }
+    /* The target and its textures (a new target unbinds them first: a
+     * surface sampled by the last draw may be this draw's target). */
+    sc_om_srv(s->rtv, z ? z->dsv : NULL, srvs);
     {
         uint32_t c = st->blend_color;
         int a = st->blend_sfactor == 0x8003 || st->blend_sfactor == 0x8004
@@ -3070,7 +3310,7 @@ static void apply(const Nv2aGpuState *st, GSurf *s, GZbuf *z,
         if (a)                            /* CONSTANT_ALPHA: alpha in every channel */
             bf[0] = bf[1] = bf[2] = bf[3];
     }
-    ID3D11DeviceContext_OMSetBlendState(G.ctx, blend_state(st, clear), bf, 0xFFFFFFFFu);
+    sc_blend(blend_state(st, clear), bf);
     {
         /* RECOMP_REFL_NODEPTH=1: no depth test on small offscreen targets
          * (Orta's 128x96 river reflection). Its triangles come with z far
@@ -3084,8 +3324,7 @@ static void apply(const Nv2aGpuState *st, GSurf *s, GZbuf *z,
             rn = e && *e == '1';
         }
         (void)rn;
-        ID3D11DeviceContext_OMSetDepthStencilState(G.ctx, depth_state(st, clear || nd),
-                                                   (clear || nd) ? 0u : st->st_ref);
+        sc_depth(depth_state(st, clear || nd), (clear || nd) ? 0u : st->st_ref);
     }
 }
 
@@ -3549,6 +3788,7 @@ static int present_overlay(const D3D11_VIEWPORT *vp, GSurf *s,
     float rect[4], key[4];
     D3D11_MAPPED_SUBRESOURCE mp;
     BlitCB c;
+    sc_reset();
     ID3D11ShaderResourceView *srv[2];
     if (!G.ps_overlay || !nv2a_exec_pvideo(&px, &w, &h, rect, key))
         return 0;
@@ -3617,6 +3857,7 @@ volatile long  g_present_aa = -1;          /* 0 off, 1 smooth scaling, 2-5 + FXA
 static void gpu_present(GSurf *s)
 {
     static const float black[4] = {0, 0, 0, 1};
+    sc_reset();
     HWND hwnd;
     RECT c;
     UINT cw, ch, w, h;
@@ -3713,14 +3954,132 @@ static void gpu_present(GSurf *s)
     xbox_FramebufferGpuPresented();
 }
 
+/* [GPUTIME] (RECOMP_PB_METHOD_TIME=1), every 300 frames: how long the
+ * graphics card itself took per frame (timestamp queries, read back a few
+ * frames later so nothing waits), how much CPU the executor thread used
+ * against the wall-clock time that passed (well under 100% means it was
+ * blocked, inside the driver or waiting for commands), and the cost of the
+ * flush that starts each flip. */
+#define GT_N 6
+static ID3D11Query *s_gt_dis[GT_N], *s_gt_t0[GT_N], *s_gt_t1[GT_N];
+static int s_gt_on = -1, s_gt_cur = -1, s_gt_used[GT_N];
+static double s_gt_sum, s_gt_max, s_gt_flushms;
+static unsigned s_gt_n, s_gt_frames;
+static void gputime_frame(double flush_ms)
+{
+    int i, k;
+    if (s_gt_on < 0) {
+        const char *e = getenv("RECOMP_PB_METHOD_TIME");
+        s_gt_on = e && *e == '1';
+        if (s_gt_on) {
+            D3D11_QUERY_DESC qd;
+            qd.MiscFlags = 0;
+            for (i = 0; i < GT_N; i++) {
+                qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+                if (FAILED(ID3D11Device_CreateQuery(G.dev, &qd, &s_gt_dis[i]))) s_gt_on = 0;
+                qd.Query = D3D11_QUERY_TIMESTAMP;
+                if (FAILED(ID3D11Device_CreateQuery(G.dev, &qd, &s_gt_t0[i]))) s_gt_on = 0;
+                if (FAILED(ID3D11Device_CreateQuery(G.dev, &qd, &s_gt_t1[i]))) s_gt_on = 0;
+            }
+            fprintf(stderr, "[GPUTIME] graphics-card timing %s\n", s_gt_on ? "on" : "unavailable");
+            {   /* The PC's clock: its rate says which timer Windows uses, and
+                 * 200,000 reads say what each costs. A slow clock (a kernel
+                 * call per read) makes every timed section expensive. */
+                LARGE_INTEGER f, a, b, x;
+                FILETIME ct, et, k0, u0, k1, u1;
+                int j;
+                QueryPerformanceFrequency(&f);
+                GetThreadTimes(GetCurrentThread(), &ct, &et, &k0, &u0);
+                QueryPerformanceCounter(&a);
+                for (j = 0; j < 200000; j++)
+                    QueryPerformanceCounter(&x);
+                QueryPerformanceCounter(&b);
+                GetThreadTimes(GetCurrentThread(), &ct, &et, &k1, &u1);
+                fprintf(stderr, "[GPUTIME] clock: %.3f MHz, %.0f ns a read, %.0f%% of it in the kernel\n",
+                        (double)f.QuadPart / 1e6,
+                        (double)(b.QuadPart - a.QuadPart) * 1e9 / (double)f.QuadPart / 200000.0,
+                        100.0 * (double)(((ULONGLONG)k1.dwHighDateTime << 32 | k1.dwLowDateTime)
+                                        - ((ULONGLONG)k0.dwHighDateTime << 32 | k0.dwLowDateTime))
+                            / (double)((((ULONGLONG)k1.dwHighDateTime << 32 | k1.dwLowDateTime)
+                                        - ((ULONGLONG)k0.dwHighDateTime << 32 | k0.dwLowDateTime))
+                                       + (((ULONGLONG)u1.dwHighDateTime << 32 | u1.dwLowDateTime)
+                                          - ((ULONGLONG)u0.dwHighDateTime << 32 | u0.dwLowDateTime)) + 1));
+            }
+        }
+    }
+    if (!s_gt_on)
+        return;
+    s_gt_flushms += flush_ms;
+    if (s_gt_cur >= 0) {                                  /* close this frame */
+        ID3D11DeviceContext_End(G.ctx, (ID3D11Asynchronous *)s_gt_t1[s_gt_cur]);
+        ID3D11DeviceContext_End(G.ctx, (ID3D11Asynchronous *)s_gt_dis[s_gt_cur]);
+        s_gt_used[s_gt_cur] = 1;
+    }
+    for (k = 1; k <= GT_N; k++) {                         /* collect finished ones */
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
+        UINT64 a, b;
+        i = (s_gt_cur + k + GT_N) % GT_N;
+        if (!s_gt_used[i] || i == s_gt_cur)
+            continue;
+        if (ID3D11DeviceContext_GetData(G.ctx, (ID3D11Asynchronous *)s_gt_dis[i], &dj, sizeof dj,
+                                        D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+            continue;
+        if (ID3D11DeviceContext_GetData(G.ctx, (ID3D11Asynchronous *)s_gt_t0[i], &a, sizeof a,
+                                        D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK
+            || ID3D11DeviceContext_GetData(G.ctx, (ID3D11Asynchronous *)s_gt_t1[i], &b, sizeof b,
+                                           D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+            continue;
+        s_gt_used[i] = 0;
+        if (!dj.Disjoint && dj.Frequency && b >= a) {
+            double ms = (double)(b - a) * 1000.0 / (double)dj.Frequency;
+            s_gt_sum += ms; s_gt_n++;
+            if (ms > s_gt_max) s_gt_max = ms;
+        }
+    }
+    s_gt_cur = (s_gt_cur + 1) % GT_N;                     /* open the next */
+    if (s_gt_used[s_gt_cur]) s_gt_used[s_gt_cur] = 0;     /* never read: drop */
+    ID3D11DeviceContext_Begin(G.ctx, (ID3D11Asynchronous *)s_gt_dis[s_gt_cur]);
+    ID3D11DeviceContext_End(G.ctx, (ID3D11Asynchronous *)s_gt_t0[s_gt_cur]);
+    if (++s_gt_frames == 300) {
+        static LARGE_INTEGER w0;
+        static ULONGLONG c0;
+        LARGE_INTEGER w1, f;
+        FILETIME ct, et, kt, ut;
+        ULONGLONG c1 = 0;
+        QueryPerformanceCounter(&w1);
+        QueryPerformanceFrequency(&f);
+        if (GetThreadTimes(GetCurrentThread(), &ct, &et, &kt, &ut))
+            c1 = ((ULONGLONG)kt.dwHighDateTime << 32 | kt.dwLowDateTime)
+               + ((ULONGLONG)ut.dwHighDateTime << 32 | ut.dwLowDateTime);
+        if (w0.QuadPart) {
+            double wall = (double)(w1.QuadPart - w0.QuadPart) * 1000.0 / (double)f.QuadPart;
+            double cpu = (double)(c1 - c0) / 10000.0;
+            fprintf(stderr, "[GPUTIME] last 300 frames: %.1f ms each; graphics card %.1f ms a frame"
+                    " (worst %.1f, %u measured); executor thread used %.0f%% of a CPU core;"
+                    " flush at flip %.2f ms a frame\n",
+                    wall / 300.0, s_gt_n ? s_gt_sum / s_gt_n : 0.0, s_gt_max, s_gt_n,
+                    wall > 0 ? 100.0 * cpu / wall : 0.0, s_gt_flushms / 300.0);
+        }
+        w0 = w1; c0 = c1;
+        s_gt_sum = s_gt_max = s_gt_flushms = 0; s_gt_n = 0; s_gt_frames = 0;
+    }
+}
+
 void nv2a_gpu_flip(uint32_t present_base)
 {
     int i;
     LARGE_INTEGER t0, t1;
     if (G.state != 1)
         return;
-    forget_pending();
-    flush();
+    {
+        LARGE_INTEGER a, b, f;
+        QueryPerformanceCounter(&a);
+        forget_pending();
+        flush();
+        QueryPerformanceCounter(&b);
+        QueryPerformanceFrequency(&f);
+        gputime_frame((double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart);
+    }
     /* Only the frame being shown. Everything else stays on the GPU until
      * something reads it: a texture fetch or a dump syncs it then. */
     QueryPerformanceCounter(&t0);
@@ -3790,6 +4149,13 @@ void nv2a_gpu_flip(uint32_t present_base)
                     (double)G.t_flip * ms, (double)G.t_tex * ms, (double)G.t_zpass * ms,
                     (double)G.t_draw * ms);
             G.t_flip = G.t_tex = G.t_zpass = G.t_draw = 0;
+            if (G.vb_heap) {
+                unsigned long hh, mm, dd, rr;
+                unsigned mb;
+                nv2a_gpu_vheap_stats(&hh, &mm, &dd, &rr, &mb);
+                fprintf(stderr, "  [GPU11]   vertex heap: %lu draws from the heap, %lu uploaded,"
+                        " %lu dynamic (ring), %u MB used, %lu restarts so far\n", hh, mm, dd, mb, rr);
+            }
         }
         fflush(stderr);
         G.st_draws = G.st_tris = G.st_uploads = G.st_readbacks = G.st_surf_uploads = 0;
@@ -3814,6 +4180,157 @@ int nv2a_gpu_vsh_enabled(void)
  * and copying -- 256 bytes a vertex, ~25 MB a frame -- was most of the
  * "d3d" share of the executor's time. */
 static int s_vtx_mapped, s_vtx_at;
+
+/* ── Vertex heap: converted vertices kept on the GPU ──────────────────────
+ * Every draw used to read its vertices out of guest memory, convert them to
+ * 16 float4 rows, and write them into the dynamic ring -- even scenery that
+ * has not changed since the last frame, and Ghoulies' reflective floors draw
+ * the whole room twice a frame. That conversion was ~25% of the executor in
+ * the Grand Hallway (9 Nov, ~3,100 draws a frame). The executor now hashes
+ * the raw source bytes of a draw's index range and asks here: a range seen
+ * before with the same layout and the same bytes is drawn from this heap,
+ * with no conversion and no upload. A range whose bytes keep changing
+ * (skinned on the CPU, particles) is marked dynamic after a few changes and
+ * left to the ring. When the heap fills, it starts over.
+ * RECOMP_VTX_CACHE=0 turns it off. */
+#define VH_ROWS   (393216u)                /* 96 MB of 256-byte rows */
+#define VH_SLOTS  32768u
+static struct { uint64_t key, chash; uint32_t base, span; uint16_t changes; uint8_t used, dyn; } s_vh[VH_SLOTS];
+static uint32_t s_vh_bump;
+static int s_vh_next = -1;                 /* base vertex for the next draw, or -1 */
+static float (*s_vh_stage)[16][4];         /* rows being filled for an upload */
+static uint32_t s_vh_up_base, s_vh_up_span;
+static unsigned long s_vh_hits, s_vh_miss, s_vh_dyn, s_vh_resets;
+
+static int vh_ready(void)
+{
+    static int tried;
+    if (G.vb_heap)
+        return 1;
+    if (tried || G.state != 1 || !G.vsh_on)
+        return 0;
+    tried = 1;
+    {
+        const char *e = getenv("RECOMP_VTX_CACHE");
+        D3D11_BUFFER_DESC bd;
+        if (e && *e == '0') {
+            fprintf(stderr, "  [GPU11] vertex heap off\n");
+            return 0;
+        }
+        memset(&bd, 0, sizeof bd);
+        bd.ByteWidth = VH_ROWS * 256u;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        s_vh_stage = (float (*)[16][4])malloc((size_t)65536u * 256u);
+        if (!s_vh_stage || FAILED(ID3D11Device_CreateBuffer(G.dev, &bd, NULL, &G.vb_heap))) {
+            fprintf(stderr, "  [GPU11] vertex heap unavailable\n");
+            G.vb_heap = NULL;
+            return 0;
+        }
+        fprintf(stderr, "  [GPU11] vertex heap: %u MB\n", (VH_ROWS * 256u) >> 20);
+    }
+    return 1;
+}
+
+int nv2a_gpu_vheap_dynamic(uint64_t key)
+{
+    uint32_t h = (uint32_t)(key ^ (key >> 32)) & (VH_SLOTS - 1u), k;
+    if (!G.vb_heap)
+        return 0;
+    for (k = 0; k < 16; k++, h = (h + 1u) & (VH_SLOTS - 1u)) {
+        if (!s_vh[h].used)
+            return 0;
+        if (s_vh[h].key == key)
+            return s_vh[h].dyn;
+    }
+    return 0;
+}
+
+int nv2a_gpu_vheap_get(uint64_t key, uint64_t chash, uint32_t span, float **fill)
+{
+    uint32_t h, k, slot = ~0u;
+    *fill = NULL;
+    s_vh_next = -1;
+    if (!span || span > 65536u || !vh_ready())
+        return -1;
+    h = (uint32_t)(key ^ (key >> 32)) & (VH_SLOTS - 1u);
+    for (k = 0; k < 16; k++, h = (h + 1u) & (VH_SLOTS - 1u)) {
+        if (!s_vh[h].used) {
+            if (slot == ~0u)
+                slot = h;
+            break;
+        }
+        if (s_vh[h].key == key) {
+            if (s_vh[h].dyn) {
+                s_vh_dyn++;
+                return -1;
+            }
+            if (s_vh[h].chash == chash && s_vh[h].span == span) {
+                s_vh_hits++;
+                s_vh_next = (int)s_vh[h].base;
+                return s_vh_next;
+            }
+            if (++s_vh[h].changes >= 3) {          /* changes as it goes: the ring */
+                s_vh[h].dyn = 1;
+                s_vh_dyn++;
+                return -1;
+            }
+            slot = h;                              /* new bytes for this range */
+            break;
+        }
+    }
+    if (slot == ~0u)
+        return -1;                                 /* a crowded neighbourhood */
+    if (s_vh_bump + span > VH_ROWS) {              /* full: start over */
+        memset(s_vh, 0, sizeof s_vh);
+        s_vh_bump = 0;
+        s_vh_resets++;
+        slot = (uint32_t)(key ^ (key >> 32)) & (VH_SLOTS - 1u);
+    }
+    if (!s_vh[slot].used) {
+        s_vh[slot].used = 1;
+        s_vh[slot].key = key;
+        s_vh[slot].changes = 0;
+        s_vh[slot].dyn = 0;
+    }
+    s_vh[slot].chash = chash;
+    s_vh[slot].span = span;
+    s_vh[slot].base = s_vh_bump;
+    s_vh_bump += span;
+    s_vh_miss++;
+    s_vh_up_base = s_vh[slot].base;
+    s_vh_up_span = span;
+    *fill = &s_vh_stage[0][0][0];
+    s_vh_next = (int)s_vh[slot].base;
+    return s_vh_next;
+}
+
+void nv2a_gpu_vheap_commit(void)
+{
+    D3D11_BOX box;
+    if (!s_vh_up_span || !G.vb_heap)
+        return;
+    box.left = s_vh_up_base * 256u;
+    box.right = (s_vh_up_base + s_vh_up_span) * 256u;
+    box.top = 0; box.bottom = 1; box.front = 0; box.back = 1;
+    ID3D11DeviceContext_UpdateSubresource(G.ctx, (ID3D11Resource *)G.vb_heap, 0, &box,
+                                          s_vh_stage, 0, 0);
+    s_vh_up_span = 0;
+}
+
+void nv2a_gpu_vheap_cancel(void)
+{
+    s_vh_next = -1;
+    s_vh_up_span = 0;
+}
+
+void nv2a_gpu_vheap_stats(unsigned long *hits, unsigned long *miss, unsigned long *dyn,
+                          unsigned long *resets, unsigned *mb)
+{
+    *hits = s_vh_hits; *miss = s_vh_miss; *dyn = s_vh_dyn; *resets = s_vh_resets;
+    *mb = (unsigned)(((uint64_t)s_vh_bump * 256u) >> 20);
+    s_vh_hits = s_vh_miss = s_vh_dyn = 0;
+}
 
 void nv2a_gpu_hitch_counters(double *tex_ms, uint32_t *uploads)
 {
@@ -3850,7 +4367,9 @@ void nv2a_gpu_draw_program(const Nv2aGpuState *st, const float *in, uint32_t nve
                            uint32_t start, const float *consts)
 {
     int premapped = 0, pre_at = 0;
-    if (!in) {                            /* written by nv2a_gpu_vtx_begin's caller */
+    int vh = (s_vh_next >= 0 && G.vb_heap) ? s_vh_next : -1;   /* see nv2a_gpu_vheap_get */
+    s_vh_next = -1;
+    if (!in && vh < 0) {           /* written by nv2a_gpu_vtx_begin's caller */
         if (!s_vtx_mapped)
             return;
         nv2a_gpu_vtx_cancel();            /* unmap: the data stays */
@@ -3863,6 +4382,9 @@ void nv2a_gpu_draw_program(const Nv2aGpuState *st, const float *in, uint32_t nve
     UINT stride = 256, off = 0;
     int vat, iat;
     ID3D11Buffer *vcb[2];
+    UINT vf[2], vn[2];
+    int vring;
+    unsigned vgen;
 
     LARGE_INTEGER t0, t1;
     if (G.state != 1 || !G.vsh_on || !nverts || !nidx
@@ -3874,7 +4396,9 @@ void nv2a_gpu_draw_program(const Nv2aGpuState *st, const float *in, uint32_t nve
     if (!G.cur_surf)
         return;
 
-    if (premapped) {
+    if (vh >= 0) {
+        vat = vh * 256;                   /* already on the GPU */
+    } else if (premapped) {
         vat = pre_at;
     } else {
         vat = ring_map(G.vb_prog, 65536u * 256u, &s_vbp_pos, nverts * 256u, 256u, &mp);
@@ -3894,6 +4418,8 @@ void nv2a_gpu_draw_program(const Nv2aGpuState *st, const float *in, uint32_t nve
     vp.vinfo[1] = st->fog_enable;
     vp.vinfo[2] = st->fog_mode;
     vp.vinfo[3] = st->mode == NV2A_GPU_MODE_RC;
+    vp.vskip[0] = st->vskip; vp.vskip[1] = vp.vskip[2] = vp.vskip[3] = 0;
+    memcpy(vp.vdef, st->vdef, sizeof vp.vdef);
     vp.vpar[0] = 2.0f * (float)(st->aa_x ? st->aa_x : 1) / (float)G.cur_surf->w;   /* see aa_x */
     vp.vpar[1] = 2.0f * (float)(st->aa_y ? st->aa_y : 1) / (float)G.cur_surf->h;
     vp.vpar[2] = G.zscale;
@@ -3944,29 +4470,52 @@ void nv2a_gpu_draw_program(const Nv2aGpuState *st, const float *in, uint32_t nve
     vp.pt[2] = st->pt_sprite ? 1.0f : 0.0f;
     vp.pt[3] = 1.0f;
     memcpy(vp.ptp, st->pt_params, sizeof vp.ptp);
-    cb_write(G.cb_vp, &vp, sizeof vp);
-    cb_write(G.cb_vc, consts, 192u * 16u);
+    /* A ring that wraps (renames) partway through invalidates the slices
+     * already taken for this draw: take them again in the new ring. Binding
+     * the stale ones drew the odd object with another draw's constants --
+     * shadows and text popping in and out (3 Nov). */
+    vgen = s_cbr_gen;
+    vring = G.cbr_on && cbr_put(1, &vp, sizeof vp, &vf[0], &vn[0])
+                     && cbr_put(2, consts, 192u * 16u, &vf[1], &vn[1]);
+    if (vring && s_cbr_gen != vgen)
+        vring = cbr_put(1, &vp, sizeof vp, &vf[0], &vn[0])
+             && cbr_put(2, consts, 192u * 16u, &vf[1], &vn[1]);
+    vgen = s_cbr_gen;
+    if (!vring) {
+        cb_write(G.cb_vp, &vp, sizeof vp);
+        cb_write(G.cb_vc, consts, 192u * 16u);
+    }
 
     fill_cb(&cb, st, G.cur_tfl, G.cur_tlev);
     apply(st, G.cur_surf, G.cur_zb, G.cur_srv, &cb, 0);
-    ID3D11DeviceContext_VSSetShader(G.ctx, G.vs_prog, NULL, 0);
-    ID3D11DeviceContext_IASetInputLayout(G.ctx, G.il_prog);
-    ID3D11DeviceContext_IASetVertexBuffers(G.ctx, 0, 1, &G.vb_prog, &stride, &off);
-    ID3D11DeviceContext_IASetIndexBuffer(G.ctx, G.ib_prog, DXGI_FORMAT_R32_UINT, 0);
-    vcb[0] = G.cb_vp;
-    vcb[1] = G.cb_vc;
-    ID3D11DeviceContext_VSSetConstantBuffers(G.ctx, 1, 2, vcb);
+    if (vring && s_cbr_gen != vgen)       /* the pixel constants wrapped it */
+        vring = cbr_put(1, &vp, sizeof vp, &vf[0], &vn[0])
+             && cbr_put(2, consts, 192u * 16u, &vf[1], &vn[1]);
+    if (!vring && G.cbr_on) {             /* fall back for this draw */
+        cb_write(G.cb_vp, &vp, sizeof vp);
+        cb_write(G.cb_vc, consts, 192u * 16u);
+    }
+    sc_vs(G.vs_prog);
+    sc_il(G.il_prog);
+    sc_vb(vh >= 0 ? G.vb_heap : G.vb_prog, stride, off);
+    sc_ib(G.ib_prog);
+    vcb[0] = vring ? G.cbring : G.cb_vp;
+    vcb[1] = vring ? G.cbring : G.cb_vc;
+    sc_vscb(vcb, vring, vf, vn);
     if (st->prim_kind) {
         ID3D11GeometryShader *gs = st->prim_kind == 1 ? G.gs_pt : G.gs_ln;
-        ID3D11DeviceContext_IASetPrimitiveTopology(G.ctx, st->prim_kind == 1
+        sc_topo(st->prim_kind == 1
             ? D3D11_PRIMITIVE_TOPOLOGY_POINTLIST : D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
-        ID3D11DeviceContext_GSSetShader(G.ctx, gs, NULL, 0);
-        ID3D11DeviceContext_GSSetConstantBuffers(G.ctx, 1, 2, vcb);
+        sc_gs(gs);
+        if (vring)
+            ID3D11DeviceContext1_GSSetConstantBuffers1(G.ctx1, 1, 2, vcb, vf, vn);
+        else
+            ID3D11DeviceContext_GSSetConstantBuffers(G.ctx, 1, 2, vcb);
     }
     ID3D11DeviceContext_DrawIndexed(G.ctx, nidx, (UINT)iat / 4u, (INT)((UINT)vat / 256u));
     if (st->prim_kind) {
-        ID3D11DeviceContext_GSSetShader(G.ctx, NULL, NULL, 0);
-        ID3D11DeviceContext_IASetPrimitiveTopology(G.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        sc_gs(NULL);
+        sc_topo(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
     if (color_written(st))
         surf_touch(G.cur_surf, st->clip_x, st->clip_y, st->clip_x + st->clip_w,

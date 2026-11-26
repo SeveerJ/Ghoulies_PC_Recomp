@@ -93,6 +93,10 @@ typedef struct {
     /* Stencil (SET_STENCIL_*): test on, func 0x200-0x207, reference, read and
      * write masks, and the fail / depth-fail / pass operations. */
     uint32_t st_en, st_func, st_ref, st_rmask, st_wmask, st_fail, st_zfail, st_zpass;
+    /* Vertex inputs left unwritten in the vertex rows (bit per input): the
+     * vertex program reads vdef for them instead. 0 = every row complete. */
+    uint32_t vskip;
+    float    vdef[16][4];
 } Nv2aGpuState;
 
 /* Is the GPU back end on? Initialises on first call when RECOMP_GPU=1. */
@@ -125,6 +129,18 @@ float *nv2a_gpu_vtx_begin(uint32_t nmax);
 /* Cumulative texture-check time and texture uploads, for the hitch report. */
 void nv2a_gpu_hitch_counters(double *tex_ms, uint32_t *uploads);
 void nv2a_gpu_vtx_cancel(void);
+/* The vertex heap (nv2a_gpu.c): a draw whose index range, layout and source
+ * bytes were seen before is drawn from vertices already on the GPU.
+ * nv2a_gpu_vheap_get returns the base vertex for the next draw_program
+ * (with in = NULL and no vtx_begin), or -1 to use the ring. When *fill comes
+ * back set, write `span` rows of 16 float4 there, then call
+ * nv2a_gpu_vheap_commit before the draw. */
+int  nv2a_gpu_vheap_dynamic(uint64_t key);
+int  nv2a_gpu_vheap_get(uint64_t key, uint64_t chash, uint32_t span, float **fill);
+void nv2a_gpu_vheap_commit(void);
+void nv2a_gpu_vheap_cancel(void);
+void nv2a_gpu_vheap_stats(unsigned long *hits, unsigned long *miss, unsigned long *dyn,
+                          unsigned long *resets, unsigned *mb);
 void nv2a_gpu_draw_program(const Nv2aGpuState *st, const float *in, uint32_t nverts,
                            const uint32_t *idx, uint32_t nidx, const uint32_t *prog,
                            uint32_t start, const float *consts);

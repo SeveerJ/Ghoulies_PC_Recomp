@@ -496,15 +496,28 @@ static void note_unhandled(uint32_t method, uint32_t param)
 {
     int i;
 
+    /* Indexed, not searched: about 500 million unhandled methods a session in
+     * Ghoulies, each scanning a table of up to 175 entries. */
+    static uint8_t ix[2048];             /* 1 + table index; 0 = not seen */
+    uint32_t mi = (method >> 2) & 2047u;
+
     s_gpu.unhandled_total++;
+    i = (int)ix[mi] - 1;
+    if (i >= 0 && i < s_unhandled_count && s_unhandled[i].method == method) {
+        s_unhandled[i].count++;
+        s_unhandled[i].last_param = param;
+        return;
+    }
     for (i = 0; i < s_unhandled_count; i++) {
         if (s_unhandled[i].method == method) {
             s_unhandled[i].count++;
             s_unhandled[i].last_param = param;
+            if (i < 255) ix[mi] = (uint8_t)(i + 1);
             return;
         }
     }
     if (s_unhandled_count < PB_EXEC_MAX_UNHANDLED) {
+        if (s_unhandled_count < 255) ix[mi] = (uint8_t)(s_unhandled_count + 1);
         s_unhandled[s_unhandled_count].method = method;
         s_unhandled[s_unhandled_count].count = 1;
         s_unhandled[s_unhandled_count].last_param = param;
@@ -3721,14 +3734,180 @@ static void capture_draw(const Nv2aGpuState *st, const uint32_t *prog, uint32_t 
     fprintf(f, "\n");
 }
 
+/* ── Vertex rows and the vertex heap ─────────────────────────────────────
+ * One live attribute of a batch, and the conversion of one vertex into its
+ * 16-float4 row. Shared by the ring path and the vertex heap (see
+ * nv2a_gpu_vheap_get): a draw whose index range, attribute layout and source
+ * bytes match one drawn before is drawn from vertices already on the GPU,
+ * skipping the conversion and the upload. */
+typedef struct { const uint8_t *base; uint32_t stride, type, size, a; } VAct;
+
+static void vtx_row(float (*row)[4], const VAct *act, uint32_t na, uint32_t ix,
+                    uint32_t vskip, const float (*defrow)[4])
+{
+    uint32_t k;
+    if (!vskip)
+        memcpy(row, defrow, NV2A_VSH_INPUTS * 16);
+    for (k = 0; k < na; k++) {
+        const uint8_t *p = act[k].base + (size_t)ix * act[k].stride;
+        float *o = row[act[k].a];
+        uint32_t c, sz = act[k].size;
+        switch (act[k].type) {
+        case 0:
+            o[0] = (float)p[2] * (1.0f / 255.0f);
+            o[1] = (float)p[1] * (1.0f / 255.0f);
+            o[2] = (float)p[0] * (1.0f / 255.0f);
+            o[3] = (float)p[3] * (1.0f / 255.0f);
+            break;
+        case 2:
+            memcpy(o, p, (size_t)sz * 4);
+            break;
+        case 4:
+            for (c = 0; c < sz; c++) o[c] = (float)p[c] * (1.0f / 255.0f);
+            break;
+        case 1:
+            for (c = 0; c < sz; c++)
+                o[c] = (float)((const int16_t *)p)[c] / 32767.0f;
+            break;
+        case 5:
+            for (c = 0; c < sz; c++) o[c] = (float)((const int16_t *)p)[c];
+            break;
+        case 6: {
+            uint32_t v;
+            memcpy(&v, p, 4);
+            o[0] = (float)((int32_t)(v << 21) >> 21) / 1023.0f;
+            o[1] = (float)((int32_t)(v << 10) >> 21) / 1023.0f;
+            o[2] = (float)((int32_t)v >> 22) / 511.0f;
+            break;
+        }
+        }
+        if (vskip) {          /* the components a short attribute leaves */
+            uint32_t got = act[k].type == 0 ? 4u : act[k].type == 6 ? 3u : sz;
+            for (c = got; c < 4; c++)
+                o[c] = c == 3 ? 1.0f : 0.0f;
+        }
+    }
+}
+
+static uint64_t vh_mix(uint64_t h, uint64_t v)
+{
+    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    h *= 0xFF51AFD7ED558CCDull;
+    return h ^ (h >> 29);
+}
+
+/* A fast hash of guest bytes: 8 at a time, two lanes. */
+static uint64_t vh_bytes(uint64_t h, const uint8_t *p, size_t n)
+{
+    uint64_t a = h ^ 0x243F6A8885A308D3ull, b = h ^ 0x13198A2E03707344ull, w;
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        uint64_t x, y;
+        memcpy(&x, p + i, 8);
+        memcpy(&y, p + i + 8, 8);
+        a = (a ^ x) * 0x9FB21C651E98DF25ull;
+        b = (b ^ y) * 0xC2B2AE3D27D4EB4Full;
+        a ^= a >> 31;
+        b ^= b >> 29;
+    }
+    for (; i < n; i++)
+        a = (a ^ p[i]) * 0x100000001B3ull;
+    w = vh_mix(a, b);
+    return vh_mix(w, (uint64_t)n);
+}
+
+static uint32_t vact_bytes(const VAct *v)
+{
+    switch (v->type) {
+    case 0: case 6: return 4;
+    case 2: return v->size * 4;
+    case 4: return v->size;
+    default: return v->size * 2;
+    }
+}
+
+/* Try the vertex heap for this batch. On success s_vmap holds each index's
+ * row, *nu the row count, and the next nv2a_gpu_draw_program (in = NULL)
+ * draws from the heap. */
+static int vtx_heap_try(uint32_t n, const VAct *act, uint32_t na, uint32_t vskip,
+                        const float (*defrow)[4], int ff, const uint8_t *mem, uint32_t *nu)
+{
+    static int on = -1;
+    uint32_t imin = 0xFFFFFFFFu, imax = 0, span, i, k, nr = 0;
+    uint64_t key, ch = 0;
+    struct { const uint8_t *lo, *hi; } r[NV2A_VSH_INPUTS];
+    float *fill;
+    int vh;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_VTX_CACHE");
+        on = !(e && *e == '0');
+    }
+    if (!on || g_capture_req || !na || n < 3)
+        return 0;
+    for (i = 0; i < n; i++) {
+        uint32_t ix = s_gpu.idx[i];
+        if (ix < imin) imin = ix;
+        if (ix > imax) imax = ix;
+    }
+    span = imax - imin + 1u;
+    if (span > 16384u || span > 8u * n + 64u)
+        return 0;
+    key = vh_mix(vh_mix(0x5BD1E9955BD1E995ull, imin), span);
+    key = vh_mix(key, (uint64_t)vskip << 1 | (uint64_t)(ff != 0));
+    for (k = 0; k < na; k++)
+        key = vh_mix(vh_mix(key, (uint64_t)(act[k].base - mem)),
+                     (uint64_t)act[k].stride | (uint64_t)act[k].type << 16
+                     | (uint64_t)act[k].size << 24 | (uint64_t)act[k].a << 32);
+    if (!vskip)
+        key = vh_bytes(key, (const uint8_t *)defrow, NV2A_VSH_INPUTS * 16);
+    if (nv2a_gpu_vheap_dynamic(key))
+        return 0;
+    /* The source bytes: each attribute's span, overlapping spans (an
+     * interleaved buffer) merged so they are read once. */
+    for (k = 0; k < na; k++) {
+        const uint8_t *lo = act[k].base + (size_t)imin * act[k].stride;
+        const uint8_t *hi = act[k].base + (size_t)imax * act[k].stride + vact_bytes(&act[k]);
+        uint32_t j;
+        for (j = 0; j < nr; j++)
+            if (lo <= r[j].hi && hi >= r[j].lo) {
+                if (lo < r[j].lo) r[j].lo = lo;
+                if (hi > r[j].hi) r[j].hi = hi;
+                break;
+            }
+        if (j == nr) {
+            r[nr].lo = lo;
+            r[nr].hi = hi;
+            nr++;
+        }
+    }
+    for (k = 0; k < nr; k++)
+        ch = vh_bytes(ch ^ k, r[k].lo, (size_t)(r[k].hi - r[k].lo));
+    vh = nv2a_gpu_vheap_get(key, ch, span, &fill);
+    if (vh < 0)
+        return 0;
+    if (fill) {
+        float (*rows)[NV2A_VSH_INPUTS][4] = (float (*)[NV2A_VSH_INPUTS][4])fill;
+        for (i = 0; i < span; i++)
+            vtx_row(rows[i], act, na, imin + i, vskip, defrow);
+        nv2a_gpu_vheap_commit();
+    }
+    for (i = 0; i < n; i++)
+        s_vmap[i] = s_gpu.idx[i] - imin;
+    *nu = span;
+    return 1;
+}
+
 static void gpu_program_batch_x(int ff)
 {
     const uint32_t *prog;
     const float *consts;
     uint32_t start, i, a, n = s_gpu.idx_count, nu = 0, nt = 0;
-    int direct = 0;
+    int direct = 0, heap = 0;
     uint32_t kind = 0;                 /* 1 points, 2 lines */
-    static int no_rc = -1;
+    static int no_rc = -1, vskip_on = -1;
+    static float vdef[NV2A_VSH_INPUTS][4];
+    uint32_t vskip = 0;
     Nv2aGpuState st;
 
     uint64_t pbt0 = __rdtsc();
@@ -3762,16 +3941,20 @@ static void gpu_program_batch_x(int ff)
      * vertex was 43% of the executor's time in stage 1. */
     if (!s_gpu.inline_active) {
         static float defrow[NV2A_VSH_INPUTS][4];
-        struct { const uint8_t *base; uint32_t stride, type, size, a; } act[NV2A_VSH_INPUTS];
-        uint32_t na = 0, k;
+        VAct act[NV2A_VSH_INPUTS];
+        uint32_t na = 0;
         const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
-        /* Straight into the GPU's vertex ring when it can take them. */
-        float (*vout)[NV2A_VSH_INPUTS][4] =
-            (float (*)[NV2A_VSH_INPUTS][4])nv2a_gpu_vtx_begin(n);
-        if (!vout)
-            vout = s_vin;
-        s_probe_row = vout[0];
-        direct = vout != s_vin;
+        float (*vout)[NV2A_VSH_INPUTS][4];
+        /* Inputs the batch does not read from memory are no longer written
+         * into every 256-byte row: the vertex program takes them from a
+         * constant (g_vdef). Writing all sixteen for every vertex was ~15%
+         * of the executor thread in Ghoulies' busy rooms (3 Nov). Off while
+         * a capture is being taken (it runs the rows on the CPU), or with
+         * RECOMP_VTX_SKIP=0. */
+        if (vskip_on < 0) {
+            const char *e = getenv("RECOMP_VTX_SKIP");
+            vskip_on = !(e && *e == '0');
+        }
         for (a = 0; a < NV2A_VSH_INPUTS; a++) {
             const VertexAttr *at = &s_gpu.attr[a];
             int live = at->size && at->stride && at->offset
@@ -3788,49 +3971,29 @@ static void gpu_program_batch_x(int ff)
             } else if (ff || imm_all()) {
                 memcpy(defrow[a], s_gpu.imm_attr[a], 16);
             }
+            if (!live)
+                vskip |= 1u << a;
         }
+        if (!vskip_on || g_capture_req || NV2A_VSH_INPUTS != 16)
+            vskip = 0;
+        if (vskip)
+            memcpy(vdef, defrow, sizeof vdef);
+        heap = vtx_heap_try(n, act, na, vskip, (const float (*)[4])defrow, ff, mem, &nu);
+        /* Otherwise straight into the GPU's vertex ring when it can take them. */
+        vout = heap ? s_vin
+             : (float (*)[NV2A_VSH_INPUTS][4])nv2a_gpu_vtx_begin(n);
+        if (!vout)
+            vout = s_vin;
+        s_probe_row = heap ? NULL : vout[0];
+        direct = !heap && vout != s_vin;
+        if (!heap)
         for (i = 0; i < n; i++) {
             uint32_t ix = s_gpu.idx[i], h = ix & 0xFFFFu;
             if (s_vtag[h] != s_vgen || s_vfull[h] != ix) {
-                float (*row)[4] = vout[nu];
                 s_vtag[h] = s_vgen;
                 s_vfull[h] = ix;
                 s_vslot[h] = nu;
-                memcpy(row, defrow, sizeof defrow);
-                for (k = 0; k < na; k++) {
-                    const uint8_t *p = act[k].base + (size_t)ix * act[k].stride;
-                    float *o = row[act[k].a];
-                    uint32_t c, sz = act[k].size;
-                    switch (act[k].type) {
-                    case 0:
-                        o[0] = (float)p[2] * (1.0f / 255.0f);
-                        o[1] = (float)p[1] * (1.0f / 255.0f);
-                        o[2] = (float)p[0] * (1.0f / 255.0f);
-                        o[3] = (float)p[3] * (1.0f / 255.0f);
-                        break;
-                    case 2:
-                        memcpy(o, p, (size_t)sz * 4);
-                        break;
-                    case 4:
-                        for (c = 0; c < sz; c++) o[c] = (float)p[c] * (1.0f / 255.0f);
-                        break;
-                    case 1:
-                        for (c = 0; c < sz; c++)
-                            o[c] = (float)((const int16_t *)p)[c] / 32767.0f;
-                        break;
-                    case 5:
-                        for (c = 0; c < sz; c++) o[c] = (float)((const int16_t *)p)[c];
-                        break;
-                    case 6: {
-                        uint32_t v;
-                        memcpy(&v, p, 4);
-                        o[0] = (float)((int32_t)(v << 21) >> 21) / 1023.0f;
-                        o[1] = (float)((int32_t)(v << 10) >> 21) / 1023.0f;
-                        o[2] = (float)((int32_t)v >> 22) / 511.0f;
-                        break;
-                    }
-                    }
-                }
+                vtx_row(vout[nu], act, na, ix, vskip, (const float (*)[4])defrow);
                 nu++;
             }
             s_vmap[i] = s_vslot[h];
@@ -3902,12 +4065,17 @@ static void gpu_program_batch_x(int ff)
     if (!nt) {
         if (direct)
             nv2a_gpu_vtx_cancel();
+        if (heap)
+            nv2a_gpu_vheap_cancel();
         s_probe_row = NULL;
         return;
     }
     g_pbt[1] += __rdtsc() - pbt0;
     pbt0 = __rdtsc();
     gpu_state(&st, (s_gpu.rc_seen && !no_rc) ? NV2A_GPU_MODE_RC : NV2A_GPU_MODE_FF);
+    st.vskip = vskip;
+    if (vskip)
+        memcpy(st.vdef, vdef, sizeof st.vdef);
     if (kind) {
         /* Logged once per distinct kind of batch (prim, texture, size,
          * program), not just the first few: the title screen's sparkles
@@ -3940,8 +4108,8 @@ static void gpu_program_batch_x(int ff)
     if (g_capture_req)
         capture_draw(&st, prog, start, consts,
                      (const float (*)[4])(s_probe_row ? s_probe_row : s_vin[0]), nu, nt);
-    nv2a_gpu_draw_program(&st, direct ? NULL : &s_vin[0][0][0], nu, s_tri, nt, prog, start,
-                          consts);
+    nv2a_gpu_draw_program(&st, (direct || heap) ? NULL : &s_vin[0][0][0], nu, s_tri, nt, prog,
+                          start, consts);
     s_probe_row = NULL;            /* the ring slot is the GPU's again */
     g_pbt[3] += __rdtsc() - pbt0;
     s_gpu.tris_drawn += nt / 3;
@@ -5425,12 +5593,26 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         return;
 
     case NV097_FLIP_STALL: {
+        /* [FLIPTIME] (9 Nov): where the flip's time goes, every 300 flips --
+         * the cap's wait, the GPU flip (write-back + Present), the frame
+         * counter, the window hand-off, and the rest. The Grand Hallway's
+         * slow frames had the executor busy 19-33 ms, mostly in this method. */
+        static LONGLONG ft_q, ft_acc[5], ft_max[5];
+        static unsigned ft_n;
+        LARGE_INTEGER fq0, fq1;
         uint32_t show_pitch = s_gpu.drawn_offset ? s_gpu.drawn_pitch : s_gpu.pitch;
         uint32_t show = fs_choose(s_gpu.drawn_offset ? s_gpu.drawn_offset
                                                      : s_gpu.color_offset, &show_pitch);
+        if (!ft_q) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); ft_q = f.QuadPart; }
+#define FT_MARK(k) do { QueryPerformanceCounter(&fq1); ft_acc[k] += fq1.QuadPart - fq0.QuadPart; \
+                        if (fq1.QuadPart - fq0.QuadPart > ft_max[k]) ft_max[k] = fq1.QuadPart - fq0.QuadPart; \
+                        fq0 = fq1; } while (0)
+        QueryPerformanceCounter(&fq0);
         fps_cap_wait();
+        FT_MARK(0);
         /* The finished frame from the GPU into guest memory, for the window. */
         nv2a_gpu_flip(dma_resolve(show));
+        FT_MARK(1);
         if (show)
             fs_shown(show, show_pitch);
         if (s_ftrace == 2)
@@ -5442,6 +5624,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         /* And this is a completed swap, which is what a title's own swap
          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
         xbox_Nv2aFrameCounterFlip();
+        FT_MARK(2);
         /* Hand the window a copy of the frame just finished.
          *
          * The buffer the title has finished is the one the last batch drew
@@ -5465,6 +5648,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 xbox_FramebufferWindowPresent(dma_resolve(done), pitch);
             }
         }
+        FT_MARK(3);
         {
             /* RECOMP_FB_DUMP_FLIPS: dump every presented frame, not one per
              * report -- a consecutive sequence, which is what a headless
@@ -5488,6 +5672,19 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         }
         s_gpu.drawn_stale = 1;
         s_fs_nframe = 0;
+        FT_MARK(4);
+        if (++ft_n == 300) {
+            double k = 1000.0 / (double)ft_q;
+            fprintf(stderr, "[FLIPTIME] per flip, average (worst) ms: cap %.2f (%.1f), gpu flip %.2f (%.1f),"
+                    " frame counter %.2f (%.1f), window %.2f (%.1f), rest %.2f (%.1f)%c",
+                    ft_acc[0] * k / 300, ft_max[0] * k, ft_acc[1] * k / 300, ft_max[1] * k,
+                    ft_acc[2] * k / 300, ft_max[2] * k, ft_acc[3] * k / 300, ft_max[3] * k,
+                    ft_acc[4] * k / 300, ft_max[4] * k, 10);
+            memset(ft_acc, 0, sizeof ft_acc);
+            memset(ft_max, 0, sizeof ft_max);
+            ft_n = 0;
+        }
+#undef FT_MARK
 
         if (getenv("RECOMP_PB_EXEC_VERBOSE")) {
             static unsigned n;

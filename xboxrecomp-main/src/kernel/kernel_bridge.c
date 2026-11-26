@@ -43,6 +43,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <wctype.h>
+extern int xbox_log_quiet(void);
 
 /* Access to recompiled code registers. Per-thread: RECOMP_TLS comes from
  * xbox_memory_layout.h and must match the definitions there -- a plain extern
@@ -1851,9 +1852,73 @@ static DWORD WINAPI gpuwait_guard(LPVOID arg)
     }
     return 0;
 }
+/* [WAITS] (RECOMP_PB_METHOD_TIME=1): where each thread spends its time
+ * waiting in KeWaitForSingleObject -- every 10 s, the waits that took the
+ * most time, by thread, object and the host code that called (RVAs; look
+ * them up in ghoulies_recomp.map with 0x1000 taken off). */
+typedef struct { DWORD tid; uint32_t obj, type; uintptr_t bt[3]; int gpu;
+                 unsigned n; double ms, maxms; } WaitRow;
+static WaitRow s_wr[96];
+static int s_wrn;
+static SRWLOCK s_wrl = SRWLOCK_INIT;
+static void waitlog_add(uint32_t obj, void **bt, double ms, int gpu)
+{
+    static LARGE_INTEGER last, f;
+    LARGE_INTEGER now;
+    DWORD tid = GetCurrentThreadId();
+    uintptr_t base = (uintptr_t)GetModuleHandleA(NULL), b[3];
+    uint32_t type = 0xFF;
+    int i;
+    for (i = 0; i < 3; i++)
+        b[i] = bt[i] ? (uintptr_t)bt[i] - base : 0;
+    if (obj && obj < 0x04000000u)
+        type = BRIDGE_MEM32(obj) & 0xFFu;
+    AcquireSRWLockExclusive(&s_wrl);
+    for (i = 0; i < s_wrn; i++)
+        if (s_wr[i].tid == tid && s_wr[i].obj == obj && s_wr[i].bt[0] == b[0]
+            && s_wr[i].bt[1] == b[1] && s_wr[i].bt[2] == b[2])
+            break;
+    if (i == s_wrn && s_wrn < 96) {
+        memset(&s_wr[i], 0, sizeof s_wr[i]);
+        s_wr[i].tid = tid; s_wr[i].obj = obj; s_wr[i].type = type; s_wr[i].gpu = gpu;
+        memcpy(s_wr[i].bt, b, sizeof b);
+        s_wrn++;
+    }
+    if (i < s_wrn) {
+        s_wr[i].n++; s_wr[i].ms += ms;
+        if (ms > s_wr[i].maxms) s_wr[i].maxms = ms;
+    }
+    QueryPerformanceCounter(&now);
+    if (!f.QuadPart) { QueryPerformanceFrequency(&f); last = now; }
+    if ((double)(now.QuadPart - last.QuadPart) / f.QuadPart >= 10.0) {
+        int k, j;
+        last = now;
+        fprintf(stderr, "[WAITS] t %lu: biggest waits in the last 10 s\n", (unsigned long)GetTickCount());
+        for (k = 0; k < 12; k++) {
+            int best = -1;
+            for (j = 0; j < s_wrn; j++)
+                if (s_wr[j].n && (best < 0 || s_wr[j].ms > s_wr[best].ms)) best = j;
+            if (best < 0) break;
+            fprintf(stderr, "[WAITS]   thread %lu obj %08X type %u%s: %u waits, %.0f ms total,"
+                    " %.2f ms avg, %.1f ms max, from %llX %llX %llX\n",
+                    (unsigned long)s_wr[best].tid, s_wr[best].obj, s_wr[best].type,
+                    s_wr[best].gpu ? " (D3D busy event)" : "", s_wr[best].n, s_wr[best].ms,
+                    s_wr[best].ms / s_wr[best].n, s_wr[best].maxms,
+                    (unsigned long long)s_wr[best].bt[0], (unsigned long long)s_wr[best].bt[1],
+                    (unsigned long long)s_wr[best].bt[2]);
+            s_wr[best].n = 0;
+        }
+        fflush(stderr);
+        s_wrn = 0;
+    }
+    ReleaseSRWLockExclusive(&s_wrl);
+}
+
 static void bridge_KeWaitForSingleObject(void)
 {
-    static int on = -1;
+    static int on = -1, wl = -1;
+    void *bt[3] = { 0, 0, 0 };
+    LARGE_INTEGER t0, t1, fq;
     uint32_t object = STACK_ARG(0), dev;
     int watch = 0;
     if (on < 0) {
@@ -1871,9 +1936,24 @@ static void bridge_KeWaitForSingleObject(void)
         dev = BRIDGE_MEM32(s_gw_devp);
         watch = dev && object == dev + s_gw_evoff;
     }
+    if (wl < 0) {
+        const char *e = getenv("RECOMP_PB_METHOD_TIME");
+        wl = e && *e == '1';
+    }
+    if (wl) {
+        RtlCaptureStackBackTrace(1, 3, bt, NULL);
+        QueryPerformanceCounter(&t0);
+    }
     if (watch) InterlockedIncrement(&s_gw_n);
     bridge_KeWaitForSingleObject_body();
     if (watch) InterlockedDecrement(&s_gw_n);
+    if (wl) {
+        uint32_t d2 = s_gw_devp ? BRIDGE_MEM32(s_gw_devp) : 0;
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&fq);
+        waitlog_add(object, bt, (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / fq.QuadPart,
+                    d2 && object == d2 + s_gw_evoff);
+    }
 }
 
 /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
@@ -3291,11 +3371,54 @@ static void bridge_KeInitializeTimerEx(void)
 typedef struct {
     uint32_t timer_va;      /* the guest KTIMER, 0 for a free slot */
     uint32_t dpc_va;
-    long long due_ms;       /* host tick when it fires */
+    long long due_us;       /* ktimer_now_us() when it fires */
     long      period_ms;    /* 0 for one-shot */
 } XboxTimer;
 static XboxTimer g_timers[XBOX_MAX_TIMERS];
 static CRITICAL_SECTION g_timer_lock;
+
+/* The kernel timers' clock: microseconds on the performance counter. They
+ * used GetTickCount64, which moves in 15.6 ms steps, so a 16 ms periodic
+ * timer fired every 15.6 or 31.2 ms (SSX 3's port found the same thing
+ * capping it at about 43 fps), and a periodic timer drifted because each
+ * period started from when it happened to fire. Now periods keep their grid,
+ * and the timer thread wakes for the next due timer, not only at the vblank
+ * or every 10 ms. RECOMP_KTIMER_WAKE=0 turns the early wake off. */
+static long long ktimer_now_us(void)
+{
+    static LONGLONG f;
+    LARGE_INTEGER q;
+    if (!f) {
+        LARGE_INTEGER fr;
+        QueryPerformanceFrequency(&fr);
+        f = fr.QuadPart ? fr.QuadPart : 1;
+    }
+    QueryPerformanceCounter(&q);
+    return (long long)(q.QuadPart / f) * 1000000LL + (long long)(q.QuadPart % f) * 1000000LL / f;
+}
+
+/* Nanoseconds until the next kernel timer is due, or -1 if none is set. */
+static int64_t ktimer_ns_left(void)
+{
+    static int on = -1;
+    long long best = -1, now;
+    int i;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_KTIMER_WAKE");
+        on = !(e && *e == '0');
+    }
+    if (!on)
+        return -1;
+    EnterCriticalSection(&g_timer_lock);
+    for (i = 0; i < XBOX_MAX_TIMERS; i++)
+        if (g_timers[i].timer_va && (best < 0 || g_timers[i].due_us < best))
+            best = g_timers[i].due_us;
+    LeaveCriticalSection(&g_timer_lock);
+    if (best < 0)
+        return -1;
+    now = ktimer_now_us();
+    return best <= now ? 0 : (int64_t)(best - now) * 1000;
+}
 static int g_timer_started;
 
 static DWORD WINAPI kernel_timer_thread(LPVOID unused)
@@ -3337,7 +3460,10 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
             }
             {
                 int64_t pl = ptimer_ns_left();
-                if (pl >= 0 && pl < 10000000) {
+                int64_t kl = ktimer_ns_left();
+                if (kl >= 0 && kl < 10000000 && (pl < 0 || kl < pl)) {
+                    hr_sleep_ns(kl);                /* to the next kernel timer */
+                } else if (pl >= 0 && pl < 10000000) {
                     hr_sleep_ns(pl);                /* to the PTIMER alarm */
                 } else if (legacy) {
                     Sleep(10);
@@ -3349,20 +3475,24 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         ptimer_tick();
         kernel_vblank_tick();  /* the GPU's frame clock */
         kernel_drain_dpcs();   /* deferred work, before due timers */
-        now = (long long)GetTickCount64();
+        now = ktimer_now_us();
 
         for (i = 0; i < XBOX_MAX_TIMERS; i++) {
             uint32_t dpc, fired_va;
 
             EnterCriticalSection(&g_timer_lock);
-            if (!g_timers[i].timer_va || now < g_timers[i].due_ms) {
+            if (!g_timers[i].timer_va || now < g_timers[i].due_us) {
                 LeaveCriticalSection(&g_timer_lock);
                 continue;
             }
             fired_va = g_timers[i].timer_va;
             dpc = g_timers[i].dpc_va;
-            if (g_timers[i].period_ms > 0)
-                g_timers[i].due_ms = now + g_timers[i].period_ms;
+            if (g_timers[i].period_ms > 0) {
+                /* Keep the period's grid; if far behind, start again from now. */
+                g_timers[i].due_us += (long long)g_timers[i].period_ms * 1000;
+                if (g_timers[i].due_us <= now)
+                    g_timers[i].due_us = now + (long long)g_timers[i].period_ms * 1000;
+            }
             else
                 g_timers[i].timer_va = 0;      /* one-shot, done */
             LeaveCriticalSection(&g_timer_lock);
@@ -3388,7 +3518,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
 static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
                              long period_ms, uint32_t dpc_va)
 {
-    long long delay_ms = (due_100ns < 0) ? (-due_100ns) / 10000 : 0;
+    long long delay_us = (due_100ns < 0) ? (-due_100ns) / 10 : 0;
     int i, free_slot = -1;
     uint32_t was_set = 0;
 
@@ -3416,7 +3546,15 @@ static void kernel_set_timer(uint32_t timer_va, long long due_100ns,
     if (free_slot >= 0) {
         g_timers[free_slot].timer_va  = timer_va;
         g_timers[free_slot].dpc_va    = dpc_va;
-        g_timers[free_slot].due_ms    = (long long)GetTickCount64() + delay_ms;
+        g_timers[free_slot].due_us    = ktimer_now_us() + delay_us;
+        {
+            static int logged;
+            if (logged < 12 && !was_set) {
+                logged++;
+                fprintf(stderr, "  [KERNEL] KeSetTimer 0x%08X: in %lld us, period %ld ms, dpc 0x%08X\n",
+                        timer_va, delay_us, period_ms, dpc_va);
+            }
+        }
         g_timers[free_slot].period_ms = period_ms;
     }
     LeaveCriticalSection(&g_timer_lock);
@@ -3915,7 +4053,9 @@ static void bridge_NtCreateFile(void)
     {
         extern uint32_t xbox_LastFileError(void);
         uint32_t _e = g_eax ? xbox_LastFileError() : 0u;
-        if (g_eax)
+        if (xbox_log_quiet())
+            ;
+        else if (g_eax)
             fprintf(stderr, "  [FILE] -> 0x%08X FAILED (win32 err=%u%s)\n",
                     g_eax, _e,
                     _e == 32u ? " ERROR_SHARING_VIOLATION"
@@ -4315,7 +4455,7 @@ static void bridge_NtReadFile(void)
                 fprintf(stderr, "  [READ] !!! buffer %08X..%08X overlaps the GPU ring %08X..%08X\n",
                         buffer_va, buffer_va + length, g_pb_ring_lo, g_pb_ring_hi);
         }
-        if (poff)
+        if (poff && !xbox_log_quiet())
             fprintf(stderr, "  [READ] buf=%08X from=0x%08X ev=%08X apc=%08X @%lld want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
                     buffer_va, g_xbox_kernel_caller, STACK_ARG(1), STACK_ARG(2),
                     (long long)off.QuadPart, length, got,
@@ -7341,7 +7481,7 @@ static void bridge_MmGlobalData(void)
 static void bridge_KeInterruptTime(void)
 {
     /* Refresh the 100ns-since-boot counter before handing out the pointer. */
-    ULONGLONG t = (ULONGLONG)GetTickCount64() * 10000ull;
+    ULONGLONG t = (ULONGLONG)ktimer_now_us() * 10ull;     /* performance counter */
     BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME + 0) = (uint32_t)t;
     BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME + 4) = (uint32_t)(t >> 32);
     g_eax = XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME;
@@ -8699,17 +8839,46 @@ static void bridge_NtSetIoCompletion(void)
 }
 
 /* --- NtSetTimerEx (ordinal 229, 8 args = 32 bytes) --- */
+/* NTSTATUS NtSetTimerEx(HANDLE TimerHandle, PLARGE_INTEGER DueTime,
+ *                       PTIMER_APC_ROUTINE TimerApcRoutine, KPROCESSOR_MODE
+ *                       ApcMode, PVOID TimerContext, BOOLEAN WakeTimer,
+ *                       LONG Period, PBOOLEAN PreviousState);
+ * XAPI's SetWaitableTimer. It used to succeed without arming anything, so a
+ * wait on the timer only ended by its timeout, if it had one. Ported from
+ * xboxrecomp v0.17 (#265, where SSX On Tour's 60 Hz frame clock waited on
+ * one). The first few calls are logged, to see whether a title uses it. A
+ * timer APC is not delivered. */
 static void bridge_NtSetTimerEx(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    (void)STACK_ARG(5);
-    (void)STACK_ARG(6);
-    (void)STACK_ARG(7);
-    g_eax = 0;
+    HANDLE   h       = bridge_resolve_handle(STACK_ARG(0));
+    uint32_t due_va  = STACK_ARG(1);
+    uint32_t apc     = STACK_ARG(2);
+    LONG     period  = (LONG)STACK_ARG(6);
+    uint32_t prev_va = STACK_ARG(7);
+    LARGE_INTEGER due;
+    static int logged;
+
+    if (!h) {
+        g_eax = 0xC0000008u;                /* STATUS_INVALID_HANDLE */
+        return;
+    }
+    if (!bridge_buf_ok(due_va, 8, "NtSetTimerEx")
+            || (prev_va && !bridge_buf_ok(prev_va, 1, "NtSetTimerEx"))) {
+        g_eax = 0xC0000005u;                /* STATUS_ACCESS_VIOLATION */
+        return;
+    }
+    due.QuadPart = (LONGLONG)((uint64_t)BRIDGE_MEM32(due_va)
+                              | ((uint64_t)BRIDGE_MEM32(due_va + 4) << 32));
+    if (logged < 8) {
+        logged++;
+        fprintf(stderr, "  [KERNEL] NtSetTimerEx: due %lld (100 ns%s), period %ld ms, apc 0x%08X\n",
+                (long long)due.QuadPart, due.QuadPart < 0 ? ", relative" : ", absolute",
+                (long)period, apc);
+        fflush(stderr);
+    }
+    if (prev_va)                    /* the prior state is not tracked: "was not signalled" */
+        BRIDGE_MEM8(prev_va) = 0;
+    g_eax = SetWaitableTimer(h, &due, period, NULL, NULL, FALSE) ? 0 : 0xC000000Du;
 }
 
 /* --- NtSignalAndWaitForSingleObjectEx (ordinal 230, 5 args = 20 bytes) --- */

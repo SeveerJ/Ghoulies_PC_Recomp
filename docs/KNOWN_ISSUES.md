@@ -1,6 +1,8 @@
 # Known issues
 
-- **Busy rooms:** rooms with many enemies (the mummy room, the fire imps) can drop below 60 fps on many PCs. The game keeps the right speed. The default 30 fps holds steady.
+- **Busy rooms:** at 60 fps, the busiest moments in big rooms (the Grand Hallway, the mummy room) can still dip into the low 50s. The game keeps the right speed. The default 30 fps holds steady.
+- **Punch sounds:** the sound of a punch or kick landing, and the enemy's reaction to it, are missing. Other sounds play.
+- **Other programs:** heavy work in the background (compiling, video encoding) makes frame rates much less steady.
 - **High settings:** Supersampling 2x or Maximum draws the game at up to 2880 lines and is very heavy. It can cause lag and pauses of a second or more, even on a fast graphics card. If the game stutters, turn Supersampling off first.
 - **New rooms:** the first visit to a room can stutter for a short while as its shaders are built. Later visits are smooth.
 - **Low-end PCs and laptops:** 4-core laptops are well below 60 fps at higher resolutions. Keep the defaults.

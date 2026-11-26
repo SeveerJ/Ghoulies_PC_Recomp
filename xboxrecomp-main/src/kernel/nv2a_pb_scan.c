@@ -139,10 +139,23 @@ static void method_time_report(void) {}
  * search over the table was 15% of the executor thread. 0 = not seen yet. */
 static uint16_t s_seen_ix[8][2048];
 
+static int s_inv_on = -1;          /* the inventory is only ever read with RECOMP_PB_SCAN */
 static void note(uint32_t subch, uint32_t method)
 {
-    uint32_t mi = (method >> 2) & 2047u, si = subch & 7u;
-    int i = (int)s_seen_ix[si][mi] - 1;
+    uint32_t mi, si;
+    int i;
+    /* Every method of every frame came through here -- millions a second,
+     * about 6% of the executor thread -- for a table that is only printed
+     * with RECOMP_PB_SCAN set (Ghoulies, 3 Nov). */
+    if (s_inv_on <= 0) {
+        if (s_inv_on == 0)
+            return;
+        s_inv_on = getenv("RECOMP_PB_SCAN") != NULL;
+        if (!s_inv_on)
+            return;
+    }
+    mi = (method >> 2) & 2047u; si = subch & 7u;
+    i = (int)s_seen_ix[si][mi] - 1;
     if (i >= 0 && i < s_seen_count && s_seen[i].method == method && s_seen[i].subch == subch) {
         s_seen[i].count++;
         return;

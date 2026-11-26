@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4 beta (26 Nov)
+
+- Faster in busy rooms: at 60 fps the Grand Hallway and other big rooms with reflective floors now run at 57-60 fps most of the time (about 45 before), dipping to the low 50s in the very busiest moments.
+  - Vertices the game has already sent are kept on the graphics card and reused instead of being converted again every frame.
+  - Repeated graphics settings are no longer sent to the driver again for every draw.
+  - The game no longer waits up to a millisecond each time it hands the graphics chip a batch of work.
+  - Each draw's constants go into one shared buffer instead of being uploaded separately.
+- Quieter log: files opened and screen swaps are no longer written for every frame (set RECOMP_LOG_QUIET=0 to bring them back).
+- More precise game timers.
+
 ## v0.3 beta (6 Nov)
 
 - Default settings are now the lightest: original 480-line resolution, 4:3, 30 fps (as on the Xbox), no anti-aliasing. Raise them in the launcher (hold Shift while the game starts) or the F1 menu.

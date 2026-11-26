@@ -842,6 +842,20 @@ static void fence_mirrors_tick(void)
 
 static int s_nv2a_trace = 0;
 
+/* The chatty lines -- every file opened and read, every screen swap, every
+ * voice paused -- are off unless RECOMP_LOG_QUIET=0. Written unbuffered,
+ * two or more a frame, they cost the threads that matter and made an hour's
+ * session_log.txt over 20 MB (Ghoulies release, 3 Nov). */
+int xbox_log_quiet(void)
+{
+    static int q = -1;
+    if (q < 0) {
+        const char *e = getenv("RECOMP_LOG_QUIET");
+        q = !(e && *e == '0');
+    }
+    return q;
+}
+
 /* The display framebuffer, as reported by AvSetDisplayMode. Checksummed once a
  * second so a run can answer the only question that matters before building a
  * presenter: is the guest putting pixels anywhere at all, and do they change
@@ -1322,8 +1336,10 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
             uint32_t start = *(volatile uint32_t *)((char *)regs + 0x600800);
             if (start != last_start) {
                 last_start = start;
-                fprintf(stderr, "  [NV2A] PCRTC_START = 0x%08X\n", start);
-                fflush(stderr);
+                if (!xbox_log_quiet()) {
+                    fprintf(stderr, "  [NV2A] PCRTC_START = 0x%08X\n", start);
+                    fflush(stderr);
+                }
             }
         }
 

@@ -1477,3 +1477,32 @@ loc_0004D3D3: ;
 
 }
 
+/* ── D3D write-combine flush (0x177220) ──────────────────────────────────
+ *
+ * No arguments, plain ret. Sets PFB 0x100410 bit 16 and spins until the GPU
+ * clears it: on hardware that drains the CPU's write-combine buffers before
+ * the GPU reads the push buffer. Here every write is already in memory in
+ * order, and the bit is cleared by the ack thread, which sleeps a
+ * millisecond at a time when idle -- so every flush cost up to 1 ms of the
+ * game thread spinning. D3D flushes many times a frame (each push-buffer
+ * wrap, each MakeSpace): the profile of the Grand Hallway had the game
+ * thread in this loop a fifth of its time, and in its caller's space wait
+ * another seventh, with the GPU thread mostly idle (9 Nov). The flush now
+ * returns at once, as the kick-off's already does (RECOMP_KICK_FLUSH).
+ * RECOMP_WC_FLUSH=1 keeps the handshake. */
+void sub_00177220(void)
+{
+    static int keep = -1;
+    if (keep < 0) {
+        const char *e = getenv("RECOMP_WC_FLUSH");
+        keep = e && *e == '1';
+        fprintf(stderr, "[KICK] write-combine flush handshake %s\n", keep ? "kept" : "skipped");
+    }
+    if (keep) {
+        uint32_t regs = GMEM32(GMEM32(0x00181E08u) + 0x1C18u);
+        GMEM32(regs + 0x100410) = GMEM32(regs + 0x100410) | 0x10000u;
+        while (GMEM32(regs + 0x100410) & 0x10000u)
+            ;
+    }
+    g_esp += 4;                                 /* ret */
+}
