@@ -1,6 +1,6 @@
 # Known issues
 
-- **Busy rooms:** at 60 fps, the busiest moments in big rooms (the Grand Hallway, the mummy room) can still dip into the low 50s. The game keeps the right speed. The default 30 fps holds steady.
+- **Busy rooms:** at 60 fps and 2x resolution (960 lines), the busiest moments in big rooms (the Grand Hallway, the mummy room) can still dip into the low 50s. At 3x (1440 lines) they run at about 40 fps even on a fast graphics card: use 2x for 60 fps. The game keeps the right speed. The default 30 fps holds steady.
 - **Punch sounds:** the sound of a punch or kick landing, and the enemy's reaction to it, are missing. Other sounds play.
 - **Other programs:** heavy work in the background (compiling, video encoding) makes frame rates much less steady.
 - **High settings:** Supersampling 2x or Maximum draws the game at up to 2880 lines and is very heavy. It can cause lag and pauses of a second or more, even on a fast graphics card. If the game stutters, turn Supersampling off first.
